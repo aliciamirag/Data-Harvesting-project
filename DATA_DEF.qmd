@@ -1,0 +1,865 @@
+---
+title: "DATA HARVESTING"
+format: html
+editor: visual
+---
+
+## SET-UP
+
+```{r, warning=FALSE}
+library(scrapex)
+library(httr2)
+library(dplyr)
+library(ggplot2)
+library(readr)
+library(jsonlite)
+library(tibble)
+library(tidyr)
+library(rvest)
+library(httr)
+library(stringr)
+library(xml2)
+library(RSelenium)
+library(magrittr)
+library(lubridate)
+library(selenium)
+library(tidyverse)
+library(mice)
+library(DataExplorer)
+library(sf)
+library(dplyr)
+library(mapSpain)
+library(wdman)
+```
+
+## APIS
+
+### Tourist accommodation data
+
+We query the Dataestur API (managed by SEGITTUR, Spain's public tourism technology agency) to retrieve data on tourist accommodations by municipality. The base URL is common to all endpoints in this API.
+
+Endpoint used: VIVIENDA_TURISTICA_INE_MUN_DL. This endpoint returns data on tourist housing (viviendas turísticas) at the municipality level, sourced from INE records. Parameters: - desde (año) / desde (mes): start of the time range → January 2025 - hasta (año) / hasta (mes): end of the time range → March 2026 - Provincia: filters results to the province of Madrid only. 
+
+```{r}
+base_api <- "https://dataestur.azure-api.net/API-SEGITTUR-V1" # we defined the main API direction 
+req <- request(base_api) # we created an empty request from that URL base
+
+resp_vivienda <- req %>% # we create the request
+  req_url_path_append("VIVIENDA_TURISTICA_INE_MUN_DL") %>% # we add the endpoint
+  req_url_query( # we add the parameters 
+    `desde (año)` = 2025,
+    `desde (mes)` = 1,
+    `hasta (año)` = 2026,
+    `hasta (mes)` = 3,
+    Provincia = "Madrid"
+  ) %>%
+  req_perform() # we run final request
+```
+
+We extract the raw content returned by the API, save it locally as a CSV, and read it into R. We specify Latin1 encoding to correctly handle Spanish characters (ñ, accents, etc.).
+
+```{r}
+archivo_vivienda <- resp_body_raw(resp_vivienda) # we extract the raw content that API gives 
+writeBin(archivo_vivienda, "VIVIENDA_TURISTICA_INE_MUN_DL.csv") # we save it 
+datos_vivienda <- read.csv2("VIVIENDA_TURISTICA_INE_MUN_DL.csv", fileEncoding = "Latin1")
+datos_vivienda
+```
+
+### Tourist arrivals data
+
+A second request to the same API retrieves data on tourism by municipality and country of origin.
+
+Endpoint used: TURISMO_RECEPTOR_MUN_PAIS_DL. This endpoint returns data on inbound (receptor) tourism at the municipality level, broken down by country of origin. Parameters: - desde (año) / desde (mes): start of the time range → January 2025 - hasta (año) / hasta (mes): end of the time range → March 2026 - CCAA: filters to the autonomous community of Madrid - Provincia: further filters to the province of Madrid
+
+```{r}
+req2 <- request(base_api) # we created another empty request from that URL base
+
+resp_turismo <- req2 %>% # we create the request  
+  req_url_path_append("TURISMO_RECEPTOR_MUN_PAIS_DL") %>% # we add the endpoint 
+  req_url_query( # we add the parameters 
+    `desde (año)` = 2025,
+    `desde (mes)` = 1,
+    `hasta (año)` = 2026,
+    `hasta (mes)` = 3,
+    CCAA = "Comunidad de Madrid",
+    Provincia = "Madrid"
+  ) %>%
+  req_perform() # we run final request  
+```
+
+Same extraction and saving process as above are performed: 
+
+```{r}
+archivo_turismo <- resp_body_raw(resp_turismo) # we extract the raw content that API gives 
+writeBin(archivo_turismo, "TURISMO_RECEPTOR_MUN_PAIS_DL.csv") # we save it 
+datos_turismo <- read.csv2("TURISMO_RECEPTOR_MUN_PAIS_DL.csv",fileEncoding = "Latin1") 
+datos_turismo
+```
+
+
+## WEB SCRAPPING INE
+
+In this part we extract the table about number of inhabitants in each municipality of Community of Madrid from INE. 
+We first set a user agent when connecting to the INE website, as good practice to avoid being blocked.
+
+```{r}
+set_config(
+  user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36; Eva Lambistos / 100453429@alumnos.uc3m.es"))
+```
+
+We read the HTML from the INE page containing the municipal population register (Padrón Municipal, table t=2881), which provides the number of inhabitants per municipality in the Community of Madrid.
+
+```{r}
+link_ine <- "https://www.ine.es/jaxiT3/Datos.htm?t=2881"
+html_ine <- link_ine %>% read_html(encoding = "UTF-8")
+html_ine
+```
+
+We extract all HTML tables from the page and keep the first one, which contains the municipality-level population data.
+
+```{r}
+all_tables <- html_ine %>% html_table()
+ine_inhabit <- all_tables[[1]]
+ine_inhabit
+```
+
+## FINAL API DATASET
+
+The next step is cleaning the three databases (INE data, tourist arrivals data and tourist accommodation data) in order to merge them into a single table at the municipal level and construct the two variables of interest for the analysis. 
+```{r}
+# Cleaning INE dataset 
+INE <- ine_inhabit |>
+  rename("Nº_inhabitants" = "X2") |> 
+  extract(col = "X1", into = c("zip_code", "municipio"), regex = "^(\\d+)\\s+(.*)") |> 
+  filter(municipio != "" & zip_code != "28") |> 
+  select(-zip_code) |> 
+  mutate(Nº_inhabitants = parse_number(Nº_inhabitants, locale = locale(grouping_mark = ".")))
+INE
+
+# Rename the municipality column in both API datasets to match INE,
+# so all three datasets share the same join key: "municipio".
+datos_tur <- datos_turismo %>% rename(municipio = MUNICIPIO_DESTINO) 
+datos_viv <- datos_vivienda %>% rename(municipio = MUNICIPIO)        
+
+# Both setdiff function reveal that 14 municipalities present in INE and datos_viv
+# have no tourist arrival records in datos_tur — they will become NAs after the join.
+setdiff(INE$municipio, datos_tur$municipio)
+setdiff(datos_viv$municipio, datos_tur$municipio)
+
+# Cleaning tourism dataset:
+# The tourism dataset includes a row for each country of origin per municipality.
+# We filter to "Total" to get the aggregate across all origins,
+# then sum the total of tourists across all months to get the annual total per municipality.¡
+datos_tur2 <- datos_tur |>  
+  filter(PAIS_ORIGEN == "Total") |> 
+  group_by(municipio) %>%
+  summarise(TURISTAS = sum(TURISTAS, na.rm = TRUE)) %>%
+  ungroup()
+
+# Cleaning accomodations dataset:
+# The accommodation dataset has one row per municipality per month.
+# We reduce it to one row per municipality by averaging the percentage of tourist
+# housing across the available months.
+datos_viv2 <- datos_viv %>%  
+  group_by(municipio) %>%
+  summarise(PORCENTAJE_VIVIENDAS_TURISTICAS = mean(PORCENTAJE_VIVIENDAS_TURISTICAS, na.rm = TRUE)) %>%
+  ungroup()
+
+# Joining datasets:
+# INE is used as the base (all municipalities), and we left-join the two
+# API datasets onto it. This preserves all municipalities even if they
+# have no tourist data.
+datos_join <- INE %>%
+left_join(datos_viv2, by = "municipio") %>%
+left_join(datos_tur2, by = "municipio")
+
+# We compute our first tourist pressure indicator: tourists per inhabitant.
+# We also rename columns, convert NaN values (produced by mean() on all-NA
+# groups) to proper NAs, and drop the columns that are no longer needed.
+final_data1 <- datos_join |>
+  mutate("tourists/inhabitants" = TURISTAS/Nº_inhabitants) |> 
+  rename("%_tourists_accomodation"= "PORCENTAJE_VIVIENDAS_TURISTICAS",
+         "municipality" = "municipio") |> 
+  mutate(`%_tourists_accomodation` = na_if(`%_tourists_accomodation`, NaN)) |> 
+  select(-c(Nº_inhabitants, TURISTAS))
+
+final_data1
+```
+
+We created the list zonas with the correspondance of municipalities of the Community of Madrid and the zones defined in Fotocasa. 
+```{r}
+#Here we create the list manually and create the final table for the analysis 
+zonas_list <- list(
+  
+  `Madrid capital` = c(
+    "Madrid"),
+  
+  `Corredor del Henares` = c(
+    "Ajalvir", "Alcalá de Henares", "Alcobendas", "Algete", "Anchuelo",
+    "Arganda del Rey", "Camarma de Esteruelas", "Cobeña", "Coslada",
+    "Daganzo de Arriba", "Loeches", "Meco", "Mejorada del Campo",
+    "Morata de Tajuña", "Paracuellos de Jarama", "Rivas-Vaciamadrid",
+    "San Fernando de Henares", "San Sebastián de los Reyes",
+    "Santos de la Humosa, Los", "Torrejón de Ardoz", "Torres de la Alameda",
+    "Velilla de San Antonio", "Villalbilla"),
+  
+  `South urban area` = c(
+    "Álamo, El", "Alcorcón", "Aranjuez", "Arroyomolinos", "Batres",
+    "Casarrubuelos", "Chinchón", "Ciempozuelos", "Colmenar de Oreja",
+    "Cubas de la Sagra", "Fuenlabrada", "Getafe", "Griñón",
+    "Humanes de Madrid", "Leganés", "Moraleja de Enmedio", "Móstoles",
+    "Navalcarnero", "Parla", "Pinto", "San Martín de la Vega",
+    "Serranillos del Valle", "Titulcia", "Torrejón de la Calzada",
+    "Torrejón de Velasco", "Valdemoro", "Villaconejos", "Villaviciosa de Odón"),
+  
+  `Northwest urban area` = c(
+    "Alpedrete", "Boadilla del Monte", "Cercedilla", "Collado Mediano",
+    "Collado Villalba", "Colmenar Viejo", "Colmenarejo", "Escorial, El",
+    "Galapagar", "Guadarrama", "Hoyo de Manzanares", "Majadahonda",
+    "Molinos, Los", "Moralzarzal", "Pozuelo de Alarcón", "Rozas de Madrid, Las",
+    "San Agustín del Guadalix", "San Lorenzo de El Escorial", "Torrelodones",
+    "Tres Cantos", "Villanueva de la Cañada", "Villanueva del Pardillo"),
+  
+  `North mountain` = c(
+    "Acebeda, La", "Alameda del Valle", "Atazar, El", "Becerril de la Sierra",
+    "Berrueco, El", "Berzosa del Lozoya", "Boalo, El", "Braojos",
+    "Buitrago del Lozoya", "Bustarviejo", "Cabanillas de la Sierra",
+    "Cabrera, La", "Canencia", "Cervera de Buitrago", "Fresno de Torote",
+    "Fuente el Saz de Jarama", "Garganta de los Montes",
+    "Gargantilla del Lozoya y Pinilla de Buitrago", "Gascones",
+    "Guadalix de la Sierra", "Hiruela, La", "Horcajo de la Sierra-Aoslos",
+    "Horcajuelo de la Sierra", "Lozoya", "Lozoyuela-Navas-Sieteiglesias",
+    "Madarcos", "Manzanares el Real", "Miraflores de la Sierra", "Molar, El",
+    "Montejo de la Sierra", "Navacerrada", "Navalafuente",
+    "Navarredonda y San Mamés", "Patones", "Pedrezuela", "Pinilla del Valle",
+    "Piñuécar-Gandullas", "Prádena del Rincón", "Puebla de la Sierra",
+    "Puentes Viejas", "Rascafría", "Redueña", "Ribatejada",
+    "Robledillo de la Jara", "Robregordo", "Serna del Monte, La", "Somosierra",
+    "Soto del Real", "Talamanca de Jarama", "Torrelaguna",
+    "Torremocha de Jarama", "Valdeavero", "Valdemanco",
+    "Valdeolmos-Alalpardo", "Valdepiélagos", "Valdetorres de Jarama",
+    "Vellón, El", "Venturada", "Villavieja del Lozoya"),
+  
+  `Southwest` = c(
+    "Aldea del Fresno", "Brunete", "Cadalso de los Vidrios", "Cenicientos",
+    "Chapinería", "Colmenar del Arroyo", "Fresnedillas de la Oliva",
+    "Navalagamella", "Navas del Rey", "Pelayos de la Presa", "Quijorna",
+    "Robledo de Chavela", "Rozas de Puerto Real",
+    "San Martín de Valdeiglesias", "Santa María de la Alameda",
+    "Sevilla la Nueva", "Valdemaqueda", "Valdemorillo", "Villa del Prado",
+    "Villamanta", "Villamantilla", "Villanueva de Perales", "Zarzalejo"),
+  
+  `Cuenca del Tajuña` = c(
+    "Ambite", "Belmonte de Tajo", "Brea de Tajo", "Campo Real", "Carabaña",
+    "Corpa", "Estremera", "Fuentidueña de Tajo", "Nuevo Baztán",
+    "Olmeda de las Fuentes", "Orusco de Tajuña", "Perales de Tajuña",
+    "Pezuela de las Torres", "Pozuelo del Rey", "Santorcaz", "Tielmes",
+    "Valdaracete", "Valdelaguna", "Valdilecha", "Valverde de Alcalá",
+    "Villamanrique de Tajo", "Villar del Olmo", "Villarejo de Salvanés"))
+
+zonas_territoriales <- enframe(
+  zonas_list,
+  name = "zona_territorial",
+  value = "municipality") |>
+  unnest(municipality)
+
+final_data2 <- final_data1 |>
+  left_join(zonas_territoriales, by = "municipality")
+
+final_data2
+```
+
+```{r, warning=FALSE}
+#Missing values: 
+#Plotting NA's
+plot_missing(final_data2)
+
+#Complete case analysis -> dropping NA's
+analysis_data <- final_data2 |>
+  drop_na(`tourists/inhabitants`, `%_tourists_accomodation`)
+analysis_data
+```
+
+## RQ 1
+
+-   RQ1: Do municipalities with more tourist pressure have a higher proportion of tourist accommodations?
+
+Tourist pressure is highly concentrated in the North mountain zone, which dominates both axes. Most municipalities from other zones cluster near zero on both dimensions, which shows that the only region affected by touristification is North mountain. The variables do not present a clear linear relationship. 
+```{r}
+# Scatter plot Labor rate vs. GDP per capita 
+ggplot(analysis_data, aes(x=`tourists/inhabitants`, y=`%_tourists_accomodation`, color=zona_territorial))+ geom_point(alpha=0.7)+
+  theme_minimal()+
+  labs(title = "Tourist pressure and tourist accommodation by municipality", subtitle="(color denotes area of Comunidad de Madrid)", caption="Source: INE and Dataestur",
+       x = "Tourists / inhabitants", y = "% Tourist accommodation")
+
+# Scatter plot with facets per zone:
+ggplot(
+  analysis_data, 
+  aes(x=`tourists/inhabitants`, y=`%_tourists_accomodation`, color=zona_territorial)) +
+  geom_point(alpha=0.7) +
+  facet_wrap(~ zona_territorial) +
+  theme_minimal()+ theme(legend.position="none") +
+  labs(title = "Tourist pressure and tourist accommodation by municipality", subtitle="(color denotes zone)", caption="Source: INE and Dataestur",
+       x = "Tourists / inhabitants", y = "% Tourist accommodation")
+```
+
+As we can see the Spearman correlation coefficient between percentage of tourists accomodation and tourist/inhabitants is 0.326, which means they have a low correlation. In the regression we can observe that the only variable that significantly impacts the percentage of tourist accomodation is being from the North mountain.
+```{r}
+# Correlation
+cor.test(analysis_data$`tourists/inhabitants`,
+         analysis_data$`%_tourists_accomodation`,
+         method = "spearman")
+
+# Regression
+model2 <- lm(`%_tourists_accomodation` ~ `tourists/inhabitants` + zona_territorial,
+            data = analysis_data)
+summary(model2)
+```
+ 
+Now, we plot in different maps the distribution of the two main variables of the research question 1 by municipality as well as the average percentage of tourist accomodation per zone and the zones of the Community of Madrid. 
+```{r, warning = FALSE}
+# Creating a column of mean percentage of tourist accomodation per zone 
+final_data_acomm <- final_data2 |>
+  group_by(zona_territorial) |>
+  mutate(
+    mean_tourist_accommodation = mean(`%_tourists_accomodation`, na.rm = TRUE)) |>
+  ungroup()
+final_data_acomm
+
+# Downloading municipalities
+esp_muni <- esp_get_munic_siane()
+
+# Only C. of Madrid
+madrid_map <- esp_muni |>
+  filter(cpro == "28")
+
+# Making the names of municipalities match 
+setdiff(madrid_map$name, final_data_acomm$municipality)
+setdiff(final_data_acomm$municipality, madrid_map$name)
+
+data_map <- final_data_acomm |>
+  mutate(
+    municipality = recode(
+      municipality,
+      "Acebeda, La" = "La Acebeda",
+      "Álamo, El" = "El Álamo",
+      "Atazar, El" = "El Atazar",
+      "Berrueco, El" = "El Berrueco",
+      "Boalo, El" = "El Boalo",
+      "Cabrera, La" = "La Cabrera",
+      "Escorial, El" = "El Escorial",
+      "Hiruela, La" = "La Hiruela",
+      "Molar, El" = "El Molar",
+      "Molinos, Los" = "Los Molinos",
+      "Rozas de Madrid, Las" = "Las Rozas de Madrid",
+      "Santos de la Humosa, Los" = "Los Santos de la Humosa",
+      "Serna del Monte, La" = "La Serna del Monte",
+      "Vellón, El" = "El Vellón"))
+
+# Joining 
+madrid_map_data <- madrid_map |>
+  left_join(data_map, by = c("name" = "municipality"))
+
+madrid_map_data
+
+# Summary to set the ranges 
+summary(final_data_acomm)
+
+# Drawing a map for each zone 
+P_regions <- ggplot(madrid_map_data) +
+  geom_sf(aes(fill = zona_territorial), color = "white", linewidth = 0.15) +
+  scale_fill_viridis_d(na.value = "grey75") +
+  theme_void() +
+  labs(
+    title = "Territorial zones of municipalities in Madrid",
+    fill = "Territorial zone")
+P_regions
+
+# Drawing a map for each variable
+P1 <- ggplot(madrid_map_data) +
+  geom_sf(aes(fill = `tourists/inhabitants`), color = "white", linewidth = 0.15) +
+  scale_fill_viridis_c(
+    limits = c(0,4), 
+    oob = scales::squish, 
+    na.value = "grey75") + 
+  theme_void() +
+  labs(
+    title = "Tourist pressure by municipality",
+    fill = "Tourists / inhabitants")
+P1
+
+P2 <- ggplot(madrid_map_data) +
+  geom_sf(aes(fill = `%_tourists_accomodation`), color = "white", linewidth = 0.15) +
+  scale_fill_viridis_c(
+    limits = c(0,2.6), 
+    oob = scales::squish,
+    na.value = "grey75"
+  ) +
+  theme_void() +
+  labs(
+    title = "Tourist accommodation share by municipality",
+    fill = "% tourist accommodation"
+  )
+P2
+
+P3 <- ggplot(madrid_map_data) +
+  geom_sf(aes(fill = mean_tourist_accommodation), color = "white", linewidth = 0.15) +
+  scale_fill_viridis_c(
+    limits = c(0,1.5),  
+    oob = scales::squish, 
+    na.value = "grey75") + 
+  theme_void() +
+  labs(
+    title = "Average share of tourist accommodation by area",
+    fill = "Average % tourist accommodation")
+P3
+```
+
+## WEB SCRAPPING FOTOCASA 
+
+The following code performs web scraping on the Fotocasa homepage to extract information about variables of rent, specifically the monthly price and square meters We have run this process for the seven different areas of Madrid listed on the Fotocasa website. First, using Selenium, we open the browser, access the website, accept cookies and dismiss pop-up windows in order to interact with the page. Next, we scroll progressively to load the available articles and extract the two variables for each. Finally, we save this data in a table, adding a column for the corresponding area. 
+
+```{r}
+#ZONA: corredor-del-henares
+library(selenium)
+
+# Only asks to download ONCE, then saves permanently
+server <- selenium_server(temp = FALSE) 
+# Temp is to not download the server everytime
+Sys.sleep(5)
+# Connect to Chrome
+WEB <- SeleniumSession$new(browser = "chrome")
+
+# Navigate
+WEB$navigate("https://www.fotocasa.es/es/alquiler/viviendas/madrid-provincia/corredor-del-henares/l?sortType=publicationDate")
+
+WEB$find_element(value = "#didomi-notice-agree-button")$click()
+
+WEB$find_element(using = "xpath", value = "//button[contains(text(),'No, gracias')]")$click()
+
+
+# Scroll to load all articles
+for (i in 1:15) {
+  WEB$execute_script(sprintf("window.scrollTo(0, document.body.scrollHeight * %f);", i / 15))
+  Sys.sleep(0.7)
+}
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+prices <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "css selector", value = ".text-display-3")
+  prices[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+prices
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+m2 <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "xpath", value = ".//li[contains(text(), 'm²')]")
+  m2[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+m2
+
+fotocasa <-
+  tibble::tibble(prices, m2) |>
+  mutate(zona = "Corredor del Henares")
+fotocasa
+```
+
+```{r}
+#ZONA: sureste-cuenca-tajuña
+
+Sys.sleep(60)
+# Only asks to download ONCE, then saves permanently
+server <- selenium_server(temp = FALSE) 
+# Temp is to not download the server everytime
+Sys.sleep(5)
+# Connect to Chrome
+WEB <- SeleniumSession$new(browser = "chrome")
+
+# Navigate
+WEB$navigate("https://www.fotocasa.es/es/alquiler/viviendas/madrid-provincia/madrid-sureste-cuenca-tajuna/l?sortType=publicationDate")
+
+WEB$find_element(value = "#didomi-notice-agree-button")$click()
+
+WEB$find_element(using = "xpath", value = "//button[contains(text(),'No, gracias')]")$click()
+
+
+# Scroll to load all articles
+for (i in 1:15) {
+  WEB$execute_script(sprintf("window.scrollTo(0, document.body.scrollHeight * %f);", i / 15))
+  Sys.sleep(0.7)
+}
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+prices <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "css selector", value = ".text-display-3")
+  prices[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+prices
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+m2 <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "xpath", value = ".//li[contains(text(), 'm²')]")
+  m2[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+m2
+
+fotocasa_sureste <-
+  tibble::tibble(prices, m2)|>
+  mutate(zona = "Cuenca del Tajuña")
+fotocasa_sureste
+
+```
+
+```{r}
+#ZONA: Madrid capital 
+
+Sys.sleep(60)
+# Only asks to download ONCE, then saves permanently
+server <- selenium_server(temp = FALSE) 
+# Temp is to not download the server everytime
+Sys.sleep(5)
+# Connect to Chrome
+WEB <- SeleniumSession$new(browser = "chrome")
+
+# Navigate
+WEB$navigate("https://www.fotocasa.es/es/alquiler/viviendas/madrid-provincia/madrid-zona-de/l?sortType=publicationDate")
+
+WEB$find_element(value = "#didomi-notice-agree-button")$click()
+
+WEB$find_element(using = "xpath", value = "//button[contains(text(),'No, gracias')]")$click()
+
+
+# Scroll to load all articles
+for (i in 1:15) {
+  WEB$execute_script(sprintf("window.scrollTo(0, document.body.scrollHeight * %f);", i / 15))
+  Sys.sleep(0.7)
+}
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+prices <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "css selector", value = ".text-display-3")
+  prices[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+prices
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+m2 <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "xpath", value = ".//li[contains(text(), 'm²')]")
+  m2[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+m2
+
+fotocasa_capital <-
+  tibble::tibble(prices, m2)|>
+  mutate(zona = "Madrid capital")
+fotocasa_capital
+```
+
+```{r}
+#ZONA: noroeste 
+
+Sys.sleep(60)
+# Only asks to download ONCE, then saves permanently
+server <- selenium_server(temp = FALSE) 
+# Temp is to not download the server everytime
+Sys.sleep(5)
+# Connect to Chrome
+WEB <- SeleniumSession$new(browser = "chrome")
+
+# Navigate
+WEB$navigate("https://www.fotocasa.es/es/alquiler/viviendas/madrid-provincia/zona-noroeste/l?sortType=publicationDate")
+
+WEB$find_element(value = "#didomi-notice-agree-button")$click()
+
+WEB$find_element(using = "xpath", value = "//button[contains(text(),'No, gracias')]")$click()
+
+
+# Scroll to load all articles
+for (i in 1:15) {
+  WEB$execute_script(sprintf("window.scrollTo(0, document.body.scrollHeight * %f);", i / 15))
+  Sys.sleep(0.7)
+}
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+prices <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "css selector", value = ".text-display-3")
+  prices[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+prices
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+m2 <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "xpath", value = ".//li[contains(text(), 'm²')]")
+  m2[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+m2
+
+fotocasa_noroeste <-
+  tibble::tibble(prices, m2) |>
+  mutate(zona = "Northwest urban area")
+fotocasa_noroeste
+
+```
+
+```{r}
+#ZONA: norte 
+
+Sys.sleep(60)
+# Only asks to download ONCE, then saves permanently
+server <- selenium_server(temp = FALSE) 
+# Temp is to not download the server everytime
+Sys.sleep(5)
+# Connect to Chrome
+WEB <- SeleniumSession$new(browser = "chrome")
+
+# Navigate
+WEB$navigate("https://www.fotocasa.es/es/alquiler/viviendas/madrid-provincia/zona-norte-de-madrid/l?sortType=publicationDate")
+
+WEB$find_element(value = "#didomi-notice-agree-button")$click()
+
+WEB$find_element(using = "xpath", value = "//button[contains(text(),'No, gracias')]")$click()
+
+
+# Scroll to load all articles
+for (i in 1:15) {
+  WEB$execute_script(sprintf("window.scrollTo(0, document.body.scrollHeight * %f);", i / 15))
+  Sys.sleep(0.7)
+}
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+prices <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "css selector", value = ".text-display-3")
+  prices[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+prices
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+m2 <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "xpath", value = ".//li[contains(text(), 'm²')]")
+  m2[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+m2
+
+fotocasa_norte <-
+  tibble::tibble(prices, m2)|>
+  mutate(zona = "North mountain")
+fotocasa_norte
+```
+
+```{r}
+#ZONA: zona sur 
+Sys.sleep(60)
+# Only asks to download ONCE, then saves permanently
+server <- selenium_server(temp = FALSE) 
+# Temp is to not download the server everytime
+Sys.sleep(5)
+# Connect to Chrome
+WEB <- SeleniumSession$new(browser = "chrome")
+
+# Navigate
+WEB$navigate("https://www.fotocasa.es/es/alquiler/viviendas/madrid-provincia/zona-sur-de-madrid/l?sortType=publicationDate")
+
+WEB$find_element(value = "#didomi-notice-agree-button")$click()
+
+WEB$find_element(using = "xpath", value = "//button[contains(text(),'No, gracias')]")$click()
+
+
+# Scroll to load all articles
+for (i in 1:15) {
+  WEB$execute_script(sprintf("window.scrollTo(0, document.body.scrollHeight * %f);", i / 15))
+  Sys.sleep(0.7)
+}
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+prices <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "css selector", value = ".text-display-3")
+  prices[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+prices
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+m2 <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "xpath", value = ".//li[contains(text(), 'm²')]")
+  m2[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+m2
+
+fotocasa_sur <-
+  tibble::tibble(prices, m2)|>
+  mutate(zona = "South urban area")
+fotocasa_sur
+
+```
+
+```{r}
+#ZONA: suroeste 
+Sys.sleep(60)
+# Only asks to download ONCE, then saves permanently
+server <- selenium_server(temp = FALSE) 
+# Temp is to not download the server everytime
+Sys.sleep(5)
+# Connect to Chrome
+WEB <- SeleniumSession$new(browser = "chrome")
+
+# Navigate
+WEB$navigate("https://www.fotocasa.es/es/alquiler/viviendas/madrid-provincia/zona-suroeste/l?sortType=publicationDate")
+
+WEB$find_element(value = "#didomi-notice-agree-button")$click()
+
+WEB$find_element(using = "xpath", value = "//button[contains(text(),'No, gracias')]")$click()
+
+
+# Scroll to load all articles
+for (i in 1:15) {
+  WEB$execute_script(sprintf("window.scrollTo(0, document.body.scrollHeight * %f);", i / 15))
+  Sys.sleep(0.7)
+}
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+prices <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "css selector", value = ".text-display-3")
+  prices[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+prices
+
+articles <- WEB$find_elements(using = "css selector", value = "article")
+
+m2 <- character(length(articles))
+for (i in seq_along(articles)) {
+  el <- articles[[i]]$find_elements(using = "xpath", value = ".//li[contains(text(), 'm²')]")
+  m2[i] <- if (length(el) == 0) NA else el[[1]]$get_text()
+}
+
+m2
+
+fotocasa_suroeste <-
+  tibble::tibble(prices, m2) |>
+  mutate(zona = "Southwest")
+fotocasa_suroeste
+```
+
+In this chunk we clean and prepare the dataset based on Fotocasa information and the percentage of tourist accomodation, in order to answer the second research question. 
+```{r}
+# Joining the tables of different fotocasa areas 
+fotocasa_all <- bind_rows(
+  fotocasa, fotocasa_sureste, fotocasa_capital, fotocasa_noroeste, fotocasa_norte, fotocasa_sur, fotocasa_suroeste)
+fotocasa_all
+
+# Cleaning the fotocasa_all dataset 
+fotocasa_clean <- fotocasa_all |>
+  mutate(
+    `price/month` = as.numeric(str_extract(str_remove_all(prices, "\\."), "\\d+")),
+    metro2 = as.numeric(str_extract(m2, "\\d+")),
+    `monthly price/m2` = round(`price/month` / metro2, 2)) |> 
+  select(`monthly price/m2`, zona)
+fotocasa_clean
+
+#Grouping the fotocasa dataset by zone 
+FC <- fotocasa_clean |> 
+  group_by(zona) |> 
+  summarise(avg_monthly_price_m2 = mean(`monthly price/m2`, na.rm = TRUE))
+FC
+
+#Grouping the dataset of % of tourist accomodation 
+FDA <- final_data_acomm |>
+  distinct(zona_territorial, mean_tourist_accommodation)
+FDA
+
+# Joining both dataset 
+analysis2_data <- FDA |>
+  left_join(FC, 
+            by = c("zona_territorial" = "zona" ))
+analysis2_data
+```
+
+## RQ 2
+- RQ2: Do areas with higher proportion of tourist accommodation have on average higher rents (according to fotocasa)?
+
+Madrid capital stands out clearly with the highest median rental price (22-23 €/m²) and the widest spread. The remaining zones have lower medians with no large differences between them. South urban area and Northwest urban area show notable upper outliers and larger IQR. 
+```{r, warning = FALSE}
+#Box plot 
+boxplot <- ggplot(fotocasa_clean) +
+  aes(x= factor(zona), y= `monthly price/m2`, fill = factor(zona)) +
+  geom_boxplot(width = 0.4) +
+  scale_fill_manual(values = c("Corredor del Henares" = "lightcoral", "Cuenca del Tajuña" = "steelblue", "Madrid capital" = "lightblue", "Northwest urban area" ="pink", "North mountain" = "lightgreen", "South urban area" = "violet", "Southwest" = "turquoise")) +
+  labs(x = "Areas", y = "monthly rent price/m2", title = "Monthly rent price/m2 by area in the Comunidad de Madrid") +
+  theme_minimal() + 
+  theme(legend.position = "none") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+boxplot
+```
+
+Madrid capital combines a high tourist accommodation share (~0.9%) with the highest rental price. However, we cannot see a clear relationship between having a high percentage of tourist accomodation and higher rental prices. Therefore, we conclude that our main hypothesis cannot be fully proved.
+
+We can confirm these results with the correlation coefficient since the test has very low statistical power and cannot reliably detect an association. 
+```{r}
+#Scatter plot monthly price/m2 by area 
+ggplot(analysis2_data, 
+       aes(x = mean_tourist_accommodation, 
+           y = avg_monthly_price_m2, 
+           color = zona_territorial)) +
+  geom_point(alpha = 0.7, size = 2.8) +
+  scale_color_manual(values = c(
+    "Corredor del Henares" = "lightcoral",
+    "Cuenca del Tajuña" = "steelblue",
+    "Madrid capital" = "lightblue",
+    "Northwest urban area" = "pink",
+    "North mountain" = "lightgreen",
+    "South urban area" = "violet",
+    "Southwest" = "turquoise")) +
+  theme_minimal() +
+  labs(
+    title = "Average % of tourist accommodation and average monthly price/m2 by area",
+    caption = "Source: Dataestur and Fotocasa",
+    x = "Average % of tourist accommodation",
+    y = "Average monthly price/m2",
+    color = "Area"
+  )
+```
+
+```{r}
+#Correlation 
+cor.test(analysis2_data$mean_tourist_accommodation,
+         analysis2_data$avg_monthly_price_m2,
+         method = "spearman")
+```
+
